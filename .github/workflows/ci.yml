@@ -19,7 +19,7 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
       - uses: actions-rs/toolchain@v1
         with:
-          toolchain: stable
+          toolchain: 1.82.0
           components: rustfmt
       - name: Cargo fmt
         uses: actions-rs/cargo@v1
