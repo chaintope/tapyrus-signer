@@ -2,8 +2,8 @@
 
 use crate::errors;
 use crate::serialize::{ByteBufVisitor, HexStrVisitor};
-use redis::{Client, Commands, ControlFlow, PubSubCommands, RedisError};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use redis::{Client, Commands, ControlFlow, PubSubCommands, RedisError, RedisResult};
+use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::Ordering;
 use std::fmt::{Debug, Display};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -87,9 +87,7 @@ impl<'de> Deserialize<'de> for SignerID {
         D: Deserializer<'de>,
     {
         let vec = deserializer.deserialize_str(HexStrVisitor::new())?;
-
-        // TODO: Handle when PublicKey::from_slice returns Error
-        let pubkey = PublicKey::from_slice(&vec).unwrap();
+        let pubkey = PublicKey::from_slice(&vec).map_err(de::Error::custom)?;
         let signer_id = SignerID::new(pubkey);
         Ok(signer_id)
     }
@@ -143,9 +141,7 @@ impl<'de> Deserialize<'de> for Signature {
         D: Deserializer<'de>,
     {
         let vec = deserializer.deserialize_byte_buf(ByteBufVisitor)?;
-
-        // TODO: handle parse error
-        let signature = secp256k1::Signature::from_der(&vec).unwrap();
+        let signature = secp256k1::Signature::from_der(&vec).map_err(de::Error::custom)?;
         Ok(Signature(signature))
     }
 }
@@ -241,11 +237,10 @@ impl RedisManager {
                 {
                     let mut conn = client.get_connection()?;
                     conn.subscribe(&["tapyrus-signer", channel_name], |msg| {
-                        let _ch = msg.get_channel_name();
-                        let payload: String = msg.get_payload().unwrap();
-                        log::trace!("receive message. payload: {}", payload);
-
-                        let message: Message = serde_json::from_str(&payload).unwrap();
+                        let message = match RedisManager::decode_message(msg.get_payload()) {
+                            Some(message) => message,
+                            None => return ControlFlow::Continue,
+                        };
                         if id == message.sender_id {
                             // Ignore the message when the sender is myself.
                             ControlFlow::Continue
@@ -260,6 +255,33 @@ impl RedisManager {
                 }
             })
             .expect("Failed create RedisManagerThread.")
+    }
+
+    /// The signer message in a payload received from Redis. A payload that
+    /// cannot be read or is not a valid message is logged and skipped, so the
+    /// signer goes on with its round.
+    fn decode_message(payload: RedisResult<String>) -> Option<Message> {
+        let payload = match payload {
+            Ok(payload) => payload,
+            Err(e) => {
+                log::error!(
+                    "Skipped a Redis message whose payload cannot be read: {}",
+                    e
+                );
+                return None;
+            }
+        };
+        log::trace!("receive message. payload: {}", payload);
+        match serde_json::from_str(&payload) {
+            Ok(message) => Some(message),
+            Err(e) => {
+                log::error!(
+                    "Skipped a Redis message that is not a valid signer message: {}",
+                    e
+                );
+                None
+            }
+        }
     }
 
     fn process_message(&self, message: Message, to: String) {
@@ -444,6 +466,48 @@ mod test {
         let pubkey = TEST_KEYS.pubkeys()[4];
         let expected: SignerID = SignerID { pubkey };
         assert_eq!(expected, signer_id);
+    }
+
+    #[test]
+    fn signer_id_deserialize_invalid_key_test() {
+        // Valid hex, but not a public key: an error, not a panic.
+        let serialized = "\"0400\"";
+        assert!(serde_json::from_str::<SignerID>(serialized).is_err());
+    }
+
+    #[test]
+    fn signature_deserialize_invalid_der_test() {
+        assert!(serde_json::from_str::<Signature>("[1, 2, 3]").is_err());
+    }
+
+    #[test]
+    fn decode_message_test() {
+        let message = Message {
+            message_type: MessageType::Candidateblock(get_block(0)),
+            sender_id: SignerID::new(TEST_KEYS.pubkeys()[4]),
+            receiver_id: None,
+        };
+        let payload = serde_json::to_string(&message).unwrap();
+        assert_eq!(
+            RedisManager::decode_message(Ok(payload.clone())),
+            Some(message)
+        );
+
+        // Skipped, not panicking: an unreadable payload, a payload that is not
+        // a message, and a message whose sender is not a public key.
+        let unreadable: RedisResult<String> = Err(RedisError::from((
+            redis::ErrorKind::TypeError,
+            "not a string",
+        )));
+        assert_eq!(RedisManager::decode_message(unreadable), None);
+        assert_eq!(
+            RedisManager::decode_message(Ok("not json".to_string())),
+            None
+        );
+        let sender_hex = serde_json::to_string(&SignerID::new(TEST_KEYS.pubkeys()[4])).unwrap();
+        let bad_sender = payload.replace(&sender_hex, "\"0400\"");
+        assert_ne!(bad_sender, payload);
+        assert_eq!(RedisManager::decode_message(Ok(bad_sender)), None);
     }
 
     #[test]
