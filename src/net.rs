@@ -4,8 +4,10 @@ use crate::errors;
 use crate::serialize::{ByteBufVisitor, HexStrVisitor};
 use redis::{Client, Commands, ControlFlow, PubSubCommands, RedisError, RedisResult};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
+use std::any::Any;
 use std::cmp::Ordering;
 use std::fmt::{Debug, Display};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{channel, Receiver, Sender};
 /// メッセージを受け取って、それを処理するためのモジュール
 /// メッセージの処理は、メッセージの種類とラウンドの状態に依存する。
@@ -250,9 +252,23 @@ impl RedisManager {
                     })?;
                     Ok(())
                 }
-                if let Err(e) = inner_subscribe(id, client, message_processor, &channel_name) {
-                    let _ = error_sender.send(e);
-                }
+                // A panic here would end the thread without a word, and the signer would
+                // stop receiving messages. Report it, so the signer node subscribes again.
+                let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                    inner_subscribe(id, client, message_processor, &channel_name)
+                }));
+                let error = match result {
+                    Ok(Ok(())) => return,
+                    Ok(Err(e)) => e,
+                    Err(payload) => ConnectionManagerError {
+                        description: format!(
+                            "RedisManagerThread panicked: {}",
+                            panic_message(payload.as_ref())
+                        ),
+                        cause: None,
+                    },
+                };
+                let _ = error_sender.send(error);
             })
             .expect("Failed create RedisManagerThread.")
     }
@@ -272,12 +288,21 @@ impl RedisManager {
             }
         };
         log::trace!("receive message. payload: {}", payload);
-        match serde_json::from_str(&payload) {
-            Ok(message) => Some(message),
-            Err(e) => {
+        // curv's deserializers panic instead of returning an error on a malformed
+        // scalar or point, so a panic is caught and skipped like any other error.
+        match panic::catch_unwind(|| serde_json::from_str::<Message>(&payload)) {
+            Ok(Ok(message)) => Some(message),
+            Ok(Err(e)) => {
                 log::error!(
                     "Skipped a Redis message that is not a valid signer message: {}",
                     e
+                );
+                None
+            }
+            Err(payload) => {
+                log::error!(
+                    "Skipped a Redis message that is not a valid signer message: {}",
+                    panic_message(payload.as_ref())
                 );
                 None
             }
@@ -334,6 +359,17 @@ impl RedisManager {
     }
 }
 
+/// The message a panic was raised with, from its payload.
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        message.to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
 impl ConnectionManager for RedisManager {
     type ERROR = RedisError;
 
@@ -387,6 +423,7 @@ mod test {
     use super::*;
     use crate::tests::helper::blocks::get_block;
     use crate::tests::helper::keys::TEST_KEYS;
+    use curv::elliptic::curves::traits::ECScalar;
     use std::collections::BTreeMap;
     use std::str::FromStr;
 
@@ -508,6 +545,44 @@ mod test {
         let bad_sender = payload.replace(&sender_hex, "\"0400\"");
         assert_ne!(bad_sender, payload);
         assert_eq!(RedisManager::decode_message(Ok(bad_sender)), None);
+    }
+
+    #[test]
+    fn decode_message_malformed_share_test() {
+        // curv panics on these while deserializing; they are skipped, not panicking.
+        let threshold: usize = 1;
+        let share_count: usize = 3;
+        let secret: FE = ECScalar::new_random();
+        let (vss, shares) = VerifiableSS::share(threshold, share_count, &secret);
+        let message = Message {
+            message_type: MessageType::Blockvss(
+                BlockSigHash::default(),
+                vss.clone(),
+                shares[0].clone(),
+                vss.clone(),
+                shares[1].clone(),
+            ),
+            sender_id: SignerID::new(TEST_KEYS.pubkeys()[4]),
+            receiver_id: None,
+        };
+        let payload = serde_json::to_string(&message).unwrap();
+        assert_eq!(
+            RedisManager::decode_message(Ok(payload.clone())),
+            Some(message)
+        );
+
+        let point = serde_json::to_string(&vss.commitments[0]).unwrap();
+        let share = serde_json::to_string(&shares[0]).unwrap();
+        for (from, to) in vec![
+            (point.as_str(), "{\"x\":\"zz\",\"y\":\"zz\"}"),
+            (point.as_str(), "{\"x\":\"1\",\"y\":\"1\"}"),
+            (point.as_str(), "{\"z\":\"1\"}"),
+            (share.as_str(), "\"zz\""),
+        ] {
+            let malformed = payload.replacen(from, to, 1);
+            assert_ne!(malformed, payload);
+            assert_eq!(RedisManager::decode_message(Ok(malformed)), None);
+        }
     }
 
     #[test]
